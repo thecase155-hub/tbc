@@ -1,8 +1,10 @@
+# Render Blueprint – เว็บ TBC School (ฐานข้อมูลใช้ Neon/PostgreSQL ภายนอก ใส่ใน DATABASE_URL)
 services:
   - type: web
     name: tbc-school
     runtime: node
-    plan: free
+    plan: free            # ฟรี = ทดลอง (หลับเมื่อไม่มีคนใช้ 15 นาที) | ใช้งานจริงเปลี่ยนเป็น starter (แผนเสียเงิน เว็บไม่หลับ)
+    healthCheckPath: /healthz
     buildCommand: npm install
     startCommand: node server.js
     envVars:
@@ -10,6 +12,8 @@ services:
         value: "22"
       - key: NODE_ENV
         value: production
+      - key: KEEP_ALIVE        # ให้เว็บเรียกตัวเองทุก 10 นาทีไม่ให้หลับ (ไม่จำเป็นเมื่อใช้แผนเสียเงิน ลบบรรทัดนี้ได้)
+        value: "1"
       - key: DATABASE_URL
         sync: false
       - key: DEV_EMAIL

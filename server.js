@@ -1,6 +1,7 @@
 // TBC School – ระบบแจ้งเหตุโรงเรียน : Express + (SQLite | PostgreSQL) + Web Push + SSE
 const express=require('express'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken'),webpush=require('web-push'),fs=require('fs'),path=require('path'),D=require('./db'),crypto=require('crypto');
-const{run,get,all,tx,ins,PG,MY,SRV}=D,PORT=process.env.PORT||3000,SECRET=process.env.JWT_SECRET||'เปลี่ยนค่านี้ก่อนใช้งานจริง';
+const{run,get,all,tx,ins,PG,MY,SRV}=D,PORT=process.env.PORT||3000,PROD=process.env.NODE_ENV=='production';
+let SECRET=process.env.JWT_SECRET||'เปลี่ยนค่านี้ก่อนใช้งานจริง';
 const h=f=>(q,s,n)=>Promise.resolve(f(q,s,n)).catch(e=>{console.error(e);if(!s.headersSent)s.status(500).json({error:'เกิดข้อผิดพลาดของเซิร์ฟเวอร์'})});
 const setting=async k=>((await get('SELECT v FROM settings WHERE k=?',k))||{}).v||'';
 // บัญชีนักเรียนที่สร้างอัตโนมัติ: ชื่อผู้ใช้ = รหัสนักเรียน (ถ้าไม่มี = m<ชั้น>-<ห้อง>-<เลขที่>) อีเมลภายใน = <ชื่อผู้ใช้>@student.tbc
@@ -18,6 +19,7 @@ const SEED=[['admin','safety','ความปลอดภัย',['อาวุ
 ['advisor','health','สุขภาพ/การขาดเรียน',['ป่วย/ลาป่วย','ขาดเรียน','บาดเจ็บ']],
 ['advisor','family','ครอบครัว/ส่วนตัว',['ปัญหาครอบครัว','ปัญหาการเงิน','ความเครียด/ต้องการคุย']],
 ['advisor','other','อื่นๆ',[]]];
+const SAVE='INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v';
 const CI='INSERT INTO cats(parent,name,icon,target,sort) VALUES(?,?,?,?,?)';
 const backup=()=>{if(SRV)return;try{fs.mkdirSync('backups',{recursive:true});const f='backups/school-'+new Date().toISOString().slice(0,10)+'.db';
  if(!fs.existsSync(f))D.raw.exec(`VACUUM INTO '${f}'`);fs.readdirSync('backups').sort().slice(0,-14).forEach(x=>fs.unlinkSync('backups/'+x))}catch(e){console.log('สำรองข้อมูลไม่สำเร็จ:',e.message)}};
@@ -26,12 +28,18 @@ async function init(){
  if(D.init)await D.init();
  await D.exec(D.ddl);
  if(!(await get('SELECT 1 x FROM cats'))){let o=0;for(const[t,ic,n,subs]of SEED){const id=await ins(CI,null,n,ic,t,o++);for(const[i,s]of subs.entries())await run(CI,id,s,ic,t,i)}}
- if(!(await get("SELECT 1 x FROM users WHERE role='dev'"))){const e=(process.env.DEV_EMAIL||'dev@school.local').toLowerCase(),p=process.env.DEV_PASSWORD||'dev12345';
+ if(!(await get("SELECT 1 x FROM users WHERE role='dev'"))){const e=(process.env.DEV_EMAIL||'dev@school.local').toLowerCase(),p=process.env.DEV_PASSWORD||(PROD?genPass()+genPass():'dev12345');
   await run('INSERT INTO users(name,email,pass,role,created) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING','ผู้พัฒนา',e,bcrypt.hashSync(p,10),'dev',Date.now());
   console.log(`\n>>> สร้างบัญชีผู้พัฒนา: ${e} / ${p}  (ตั้งรหัสเองด้วยตัวแปร DEV_PASSWORD ก่อนรันครั้งแรก)\n`)}
- if(!fs.existsSync('vapid.json'))fs.writeFileSync('vapid.json',JSON.stringify(webpush.generateVAPIDKeys()));
- V=JSON.parse(fs.readFileSync('vapid.json'));webpush.setVapidDetails('mailto:admin@school.local',V.publicKey,V.privateKey);
+ // คีย์แจ้งเตือน (VAPID) และรหัสลับ JWT: ใช้ค่าจาก env ถ้าตั้งไว้ ไม่เช่นนั้นสร้างครั้งเดียวแล้วเก็บในฐานข้อมูล
+ if(process.env.VAPID_PUBLIC_KEY&&process.env.VAPID_PRIVATE_KEY)V={publicKey:process.env.VAPID_PUBLIC_KEY,privateKey:process.env.VAPID_PRIVATE_KEY};
+ else{let vk=await setting('vapid');if(!vk){vk=fs.existsSync('vapid.json')?fs.readFileSync('vapid.json','utf8'):JSON.stringify(webpush.generateVAPIDKeys());await run(SAVE,'vapid',vk)}V=JSON.parse(vk)}
+ if(!process.env.JWT_SECRET&&PROD){let k=await setting('jwt');if(!k){k=crypto.randomBytes(32).toString('hex');await run(SAVE,'jwt',k)}SECRET=k}
+webpush.setVapidDetails('mailto:admin@school.local',V.publicKey,V.privateKey);
  backup();setInterval(backup,6*3600e3);
+ // ตัวช่วยให้เว็บไม่หลับ (เปิดด้วย KEEP_ALIVE=1): เว็บเรียกตัวเองผ่านลิงก์สาธารณะทุก 10 นาที ทำให้ Render นับเป็นการใช้งาน
+ if(process.env.KEEP_ALIVE=='1'&&process.env.RENDER_EXTERNAL_URL){const u=process.env.RENDER_EXTERNAL_URL.replace(/\/$/,'')+'/healthz';let n=0;
+  setInterval(()=>fetch(u).then(r=>{if(!n++)console.log('keep-alive ping:',r.status)}).catch(e=>console.log('keep-alive ping ล้มเหลว:',e.message)),+process.env.KEEP_ALIVE_MS||600000)}
  app.listen(PORT,()=>console.log(`TBC School พร้อมใช้งานที่ http://localhost:${PORT}  (ฐานข้อมูล: ${PG?'PostgreSQL':MY?'MySQL/MariaDB':'SQLite school.db'})`));
 }
 // ---- ผู้ใช้/สิทธิ์ ----
@@ -49,20 +57,14 @@ const push=async(ids,p)=>{ids=[...new Set(ids)];if(!ids.length)return;
  for(const row of await all(`SELECT * FROM subs WHERE user_id IN (${ids.map(()=>'?').join()})`,...ids))
   try{await webpush.sendNotification(JSON.parse(row.data),JSON.stringify(p))}catch(e){if([404,410].includes(e.statusCode))await run('DELETE FROM subs WHERE endpoint=?',row.endpoint)}};
 const changed=s=>{emitAll({type:'config'});s.json({ok:1})};
-app.get('/api/stream',auth,(q,s)=>{s.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache',Connection:'keep-alive'});s.flushHeaders();
+app.get('/api/stream',auth,(q,s)=>{s.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache',Connection:'keep-alive','X-Accel-Buffering':'no'});s.flushHeaders();
  const id=q.user.id;if(!sse.has(id))sse.set(id,new Set());sse.get(id).add(s);const ka=setInterval(()=>s.write(': ka\n\n'),25000);
  q.on('close',()=>{clearInterval(ka);sse.get(id).delete(s)})});
+app.get('/healthz',(q,s)=>s.type('text').send('ok'));   // ตรวจสถานะเบาๆ (ไม่แตะฐานข้อมูล) ใช้กับ Render health check / บริการตรวจเว็บ
 app.get('/api/vapid',(q,s)=>s.json({key:V.publicKey}));
 app.post('/api/subscribe',auth,h(async(q,s)=>{await run('INSERT INTO subs(endpoint,data,user_id) VALUES(?,?,?) ON CONFLICT(endpoint) DO UPDATE SET data=excluded.data,user_id=excluded.user_id',q.body.endpoint,JSON.stringify(q.body),q.user.id);s.json({ok:1})}));
-// ---- สมัคร/เข้าสู่ระบบ (สมัครเองได้เฉพาะนักเรียน/ครู; ครูที่ปรึกษา-ผู้บริหารให้ผู้พัฒนากำหนด) ----
-app.post('/api/register',h(async(q,s)=>{const{name,email,password,role,grade,room,no}=q.body||{},st=role!='teacher';
- if(!name||!email||!password||password.length<6)return s.status(400).json({error:'กรอกข้อมูลให้ครบ (รหัสผ่านอย่างน้อย 6 ตัว)'});
- if(/@student\.tbc$/i.test(String(email)))return s.status(400).json({error:'อีเมลนี้ใช้ไม่ได้'});
- if(st&&!(+grade>=1&&+grade<=6&&+room>=1))return s.status(400).json({error:'เลือกระดับชั้นและห้อง'});
- try{const id=await ins('INSERT INTO users(name,email,pass,role,grade,room,no,created) VALUES(?,?,?,?,?,?,?,?)',name.trim(),email.toLowerCase().trim(),bcrypt.hashSync(password,10),st?'student':'teacher',st?+grade:null,st?+room:null,st&&no?+no:null,Date.now());
-  s.json(out(await load(id)))}catch(e){if(/unique|duplicate/i.test(e.message))return s.status(409).json({error:'อีเมลนี้ถูกใช้แล้ว'});throw e}}));
-app.post('/api/login',h(async(q,s)=>{let em=String(q.body.email||'').toLowerCase().trim();if(em&&!em.includes('@'))em+='@student.tbc';
- const u=await get('SELECT * FROM users WHERE email=?',em);
+// ---- เข้าสู่ระบบ (ไม่มีการสมัครเอง: บัญชีสร้างโดยผู้บริหาร/ผู้พัฒนา หรือจากการอัปโหลดรายชื่อโดยครูที่ปรึกษา) ----
+app.post('/api/login',h(async(q,s)=>{const em=String(q.body.email||'').toLowerCase().trim(),u=em.includes('@')?await get('SELECT * FROM users WHERE email=?',em):await get('SELECT * FROM users WHERE email IN (?,?) ORDER BY email',em+'@staff.tbc',em+'@student.tbc');
  if(!u||!bcrypt.compareSync(q.body.password||'',u.pass))return s.status(401).json({error:'อีเมลหรือรหัสผ่านไม่ถูกต้อง'});s.json(out(await load(u.id)))}));
 app.get('/api/me',auth,(q,s)=>s.json(q.user));
 app.get('/api/config',h(async(q,s)=>s.json({school:(await setting('school'))||'โรงเรียนของเรา',banner:await setting('banner'),cats:await all('SELECT id,parent,name,icon,target FROM cats ORDER BY sort,id')})));
@@ -97,16 +99,30 @@ app.get('/api/rooms',auth,need('advisor','admin','dev'),h(async(q,s)=>s.json(q.u
 app.get('/api/roster',auth,need('advisor','admin','dev'),h(async(q,s)=>{const[g,r]=roomOf(q);s.json((await all('SELECT no,name,code,scores FROM roster WHERE grade=? AND room=? ORDER BY no',g,r)).map(x=>({...x,login:loginId(g,r,x),scores:JSON.parse(x.scores||'{}')})))}));
 app.post('/api/roster',auth,need('advisor','dev'),h(async(q,s)=>{const[g,r]=roomOf(q),rows=(q.body.rows||[]).filter(x=>x&&String(x.name||'').trim()).slice(0,100);
  if(!(g>0&&r>0))return s.status(400).json({error:'ยังไม่ได้กำหนดห้อง'});if(!rows.length)return s.status(400).json({error:'ไม่พบรายชื่อนักเรียน'});
- // สร้าง/อัปเดตบัญชีนักเรียนทุกคนในไฟล์ (คนที่มีบัญชีแล้วไม่เปลี่ยนรหัสผ่าน)
+ // สร้าง/อัปเดตบัญชีนักเรียนทุกคนในไฟล์ (คนที่มีบัญชีแล้วไม่เปลี่ยนรหัสผ่าน; ครูที่ปรึกษาย้ายนักเรียนห้องอื่นเข้าห้องตัวเองไม่ได้)
  const seen=new Set(),A=rows.map(x=>{x.no=+x.no||0;x.code=String(x.code||'').trim().slice(0,30);let id=loginId(g,r,x);if(seen.has(id)){x.code='';id=loginId(g,r,x)}seen.add(id);
   return{x,id,email:id+'@student.tbc',name:String(x.name).trim().slice(0,100)}});
- const ex=new Map((await all(`SELECT id,email FROM users WHERE email IN (${A.map(()=>'?').join()})`,...A.map(a=>a.email))).map(u=>[u.email,u.id]));
- for(const a of A)if(!ex.has(a.email)){a.pass=genPass();a.hash=await bcrypt.hash(a.pass,8)}
+ const ex=new Map((await all(`SELECT id,email,grade,room FROM users WHERE email IN (${A.map(()=>'?').join()})`,...A.map(a=>a.email))).map(u=>[u.email,u]));
+ const bad=q.user.role=='dev'?[]:A.filter(a=>{const u=ex.get(a.email);return u&&(u.grade!=g||u.room!=r)}),good=A.filter(a=>!bad.includes(a));
+ if(!good.length)return s.status(409).json({error:'รหัสนักเรียนทุกคนในไฟล์เป็นของนักเรียนห้องอื่นแล้ว'});
+ for(const a of good)if(!ex.has(a.email)){a.pass=genPass();a.hash=await bcrypt.hash(a.pass,8)}
  await tx(async t=>{await t.run('DELETE FROM roster WHERE grade=? AND room=?',g,r);
-  for(const a of A){await t.run('INSERT INTO roster(grade,room,no,name,code,scores) VALUES(?,?,?,?,?,?)',g,r,a.x.no,a.name,a.x.code,JSON.stringify(a.x.scores||{}));
-   if(ex.has(a.email))await t.run('UPDATE users SET name=?,grade=?,room=?,no=? WHERE id=?',a.name,g,r,a.x.no||null,ex.get(a.email));
+  for(const a of good){await t.run('INSERT INTO roster(grade,room,no,name,code,scores) VALUES(?,?,?,?,?,?)',g,r,a.x.no,a.name,a.x.code,JSON.stringify(a.x.scores||{}));
+   if(ex.has(a.email))await t.run('UPDATE users SET name=?,grade=?,room=?,no=? WHERE id=?',a.name,g,r,a.x.no||null,ex.get(a.email).id);
    else await t.run("INSERT INTO users(name,email,pass,role,grade,room,no,created) VALUES(?,?,?,'student',?,?,?,?)",a.name,a.email,a.hash,g,r,a.x.no||null,Date.now())}});
- s.json({ok:A.length,created:A.filter(a=>a.pass).map(a=>({no:a.x.no,name:a.name,login:a.id,password:a.pass})),existing:A.filter(a=>!a.pass).map(a=>({no:a.x.no,name:a.name,login:a.id}))})}));
+ s.json({ok:good.length,created:good.filter(a=>a.pass).map(a=>({no:a.x.no,name:a.name,login:a.id,password:a.pass})),existing:good.filter(a=>!a.pass).map(a=>({no:a.x.no,name:a.name,login:a.id})),conflicts:bad.map(a=>({no:a.x.no,name:a.name,login:a.id}))})}));
+// เพิ่มนักเรียนทีละคน (สร้างบัญชีให้ด้วย)
+app.post('/api/roster/add',auth,need('advisor','dev'),h(async(q,s)=>{const[g,r]=roomOf(q),b=q.body||{},name=String(b.name||'').trim().slice(0,100);
+ if(!(g>0&&r>0))return s.status(400).json({error:'ยังไม่ได้กำหนดห้อง'});if(!name)return s.status(400).json({error:'ใส่ชื่อ-สกุลนักเรียน'});
+ let no=+b.no;if(!(no>0))no=(((await get('SELECT MAX(no) AS m FROM roster WHERE grade=? AND room=?',g,r))||{}).m||0)+1;
+ if(await get('SELECT 1 x FROM roster WHERE grade=? AND room=? AND no=?',g,r,no))return s.status(409).json({error:`เลขที่ ${no} มีในรายชื่อแล้ว`});
+ const x={no,code:String(b.code||'').trim().slice(0,30)},id=loginId(g,r,x),email=id+'@student.tbc',u=await get('SELECT id,grade,room FROM users WHERE email=?',email);
+ if(u&&q.user.role!='dev'&&(u.grade!=g||u.room!=r))return s.status(409).json({error:'รหัสนักเรียนนี้เป็นของนักเรียนห้องอื่นแล้ว'});
+ const pass=u?null:genPass(),hash=u?null:await bcrypt.hash(pass,8);
+ await tx(async t=>{await t.run('INSERT INTO roster(grade,room,no,name,code,scores) VALUES(?,?,?,?,?,?)',g,r,no,name,x.code,'{}');
+  if(u)await t.run('UPDATE users SET name=?,grade=?,room=?,no=? WHERE id=?',name,g,r,no,u.id);
+  else await t.run("INSERT INTO users(name,email,pass,role,grade,room,no,created) VALUES(?,?,?,'student',?,?,?,?)",name,email,hash,g,r,no,Date.now())});
+ s.json({no,name,login:id,password:pass})}));
 // รีเซ็ตรหัสผ่านนักเรียน (ถ้ายังไม่มีบัญชีจะสร้างให้)
 app.post('/api/roster/reset',auth,need('advisor','dev'),h(async(q,s)=>{const[g,r]=roomOf(q),no=+(q.body||{}).no;
  const x=await get('SELECT no,name,code FROM roster WHERE grade=? AND room=? AND no=?',g,r,no);if(!x)return s.status(404).json({error:'ไม่พบนักเรียน'});
@@ -118,11 +134,30 @@ app.post('/api/password',auth,h(async(q,s)=>{const{old,pass}=q.body||{};if(!pass
  const u=await get('SELECT pass FROM users WHERE id=?',q.user.id);if(!bcrypt.compareSync(String(old||''),u.pass))return s.status(400).json({error:'รหัสผ่านเดิมไม่ถูกต้อง'});
  await run('UPDATE users SET pass=? WHERE id=?',bcrypt.hashSync(String(pass),10),q.user.id);s.json({ok:1})}));
 // ---- ผู้พัฒนา: จัดการผู้ใช้ / หมวดหมู่ / ข้อความหน้าแอป ----
-app.get('/api/admin/users',...dev,h(async(q,s)=>s.json(await all(`SELECT ${USER} FROM users ORDER BY role,grade,room,no,name LIMIT 1000`))));
-app.post('/api/admin/users/:id',...dev,h(async(q,s)=>{const b=q.body,id=+q.params.id;
- if(!['student','teacher','advisor','admin','dev'].includes(b.role))return s.status(400).json({error:'สิทธิ์ไม่ถูกต้อง'});
- if(id==q.user.id&&b.role!='dev')return s.status(400).json({error:'ห้ามลดสิทธิ์ตัวเอง'});
+// ---- จัดการบัญชีผู้ใช้: ผู้บริหารและผู้พัฒนาเท่านั้น (ไม่มีการสมัครเอง) ----
+const ROLES=['student','teacher','advisor','admin','dev'],mgr=[auth,need('admin','dev')];
+const canAssign=(u,role)=>ROLES.includes(role)&&(u.role=='dev'||role!='dev');
+app.get('/api/users',...mgr,h(async(q,s)=>s.json(await all(`SELECT ${USER} FROM users ${q.user.role=='dev'?'':"WHERE role<>'dev'"} ORDER BY role,grade,room,no,name LIMIT 2000`))));
+app.post('/api/users',...mgr,h(async(q,s)=>{const b=q.body||{},role=b.role,name=String(b.name||'').trim().slice(0,100);let login=String(b.login||'').trim().toLowerCase();
+ if(!canAssign(q.user,role))return s.status(403).json({error:'ไม่มีสิทธิ์สร้างบัญชีระดับนี้'});
+ if(!name||!login)return s.status(400).json({error:'กรอกชื่อและชื่อผู้ใช้/อีเมล'});
+ if(!login.includes('@')){login=login.replace(/[^a-z0-9._-]/g,'');if(!login)return s.status(400).json({error:'ชื่อผู้ใช้ใช้ได้เฉพาะ a-z 0-9 . _ -'});login+=role=='student'?'@student.tbc':'@staff.tbc'}
+ else if(!/^\S+@\S+$/.test(login))return s.status(400).json({error:'อีเมลไม่ถูกต้อง'});
+ const needClass=role=='student'||role=='advisor',g=+b.grade,r=+b.room;
+ if(needClass&&!(g>=1&&g<=6&&r>=1))return s.status(400).json({error:'เลือกชั้นและห้อง'});
+ if(b.password&&String(b.password).length<6)return s.status(400).json({error:'รหัสผ่านอย่างน้อย 6 ตัว'});
+ const pass=b.password?String(b.password):genPass();
+ try{const id=await ins('INSERT INTO users(name,email,pass,role,grade,room,no,created) VALUES(?,?,?,?,?,?,?,?)',name,login,await bcrypt.hash(pass,10),role,needClass?g:null,needClass?r:null,role=='student'&&+b.no>0?+b.no:null,Date.now());
+  s.json({id,name,role,login:login.replace(/@(student|staff)\.tbc$/,''),password:pass})}
+ catch(e){if(/unique|duplicate/i.test(e.message))return s.status(409).json({error:'ชื่อผู้ใช้/อีเมลนี้ถูกใช้แล้ว'});throw e}}));
+app.post('/api/users/:id',...mgr,h(async(q,s)=>{const id=+q.params.id,b=q.body||{},t=await get('SELECT id,role FROM users WHERE id=?',id);
+ if(!t)return s.status(404).json({error:'ไม่พบผู้ใช้'});if(t.role=='dev'&&q.user.role!='dev')return s.status(403).json({error:'ไม่มีสิทธิ์'});
+ if(!canAssign(q.user,b.role))return s.status(403).json({error:'ไม่มีสิทธิ์กำหนดสิทธิ์นี้'});
+ if(id==q.user.id&&b.role!=q.user.role)return s.status(400).json({error:'ห้ามเปลี่ยนสิทธิ์ตัวเอง'});
  await run('UPDATE users SET role=?,grade=?,room=? WHERE id=?',b.role,b.grade?+b.grade:null,b.room?+b.room:null,id);emit([id],{type:'config'});s.json({ok:1})}));
+app.post('/api/users/:id/reset',...mgr,h(async(q,s)=>{const t=await get('SELECT id,name,email,role FROM users WHERE id=?',+q.params.id);
+ if(!t)return s.status(404).json({error:'ไม่พบผู้ใช้'});if(t.role=='dev'&&q.user.role!='dev')return s.status(403).json({error:'ไม่มีสิทธิ์'});
+ const pass=genPass();await run('UPDATE users SET pass=? WHERE id=?',await bcrypt.hash(pass,10),t.id);s.json({name:t.name,login:t.email.replace(/@(student|staff)\.tbc$/,''),password:pass})}));
 app.post('/api/admin/cats',...dev,h(async(q,s)=>{const b=q.body||{},t=b.target=='advisor'?'advisor':'admin';if(!b.name)return s.status(400).json({error:'ใส่ชื่อ'});
  if(b.id){await run('UPDATE cats SET name=?,icon=?,target=?,sort=? WHERE id=?',b.name,b.icon||'other',t,+b.sort||0,+b.id);await run('UPDATE cats SET target=?,icon=? WHERE parent=?',t,b.icon||'other',+b.id)}
  else{const p=b.parent?await get('SELECT * FROM cats WHERE id=?',+b.parent):null;await run(CI,p?p.id:null,b.name,p?p.icon:b.icon||'other',p?p.target:t,+b.sort||0)}
